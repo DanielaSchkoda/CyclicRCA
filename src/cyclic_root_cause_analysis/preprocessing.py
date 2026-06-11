@@ -11,7 +11,6 @@ import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
 
-
 Column = Union[str, Tuple[str, ...]]
 
 
@@ -210,14 +209,20 @@ class DropNaNs(PreprocessingStep):
         col_indices = list(X_normal.columns)
         columns_to_drop = set()
         rows_to_drop = []
-        # Step 1: Drop all rows with >50% NaNs
+        # Step 1: Drop rows with >50% NaNs, respecting min_nrow
         row_na_frac = np.mean(np.isnan(arr), axis=1)
-        rows_gt_50 = [row_indices[i] for i, frac in enumerate(row_na_frac) if frac > 0.5]
+        rows_gt_50 = [(i, frac) for i, frac in enumerate(row_na_frac) if frac > 0.5]
         if rows_gt_50:
-            mask = [i for i, idx in enumerate(row_indices) if idx not in rows_gt_50]
-            arr = arr[mask, :]
-            row_indices = [row_indices[i] for i in mask]
-            rows_to_drop.extend(rows_gt_50)
+            max_droppable = max(0, arr.shape[0] - self.min_nrow)
+            rows_gt_50_sorted = sorted(rows_gt_50, key=lambda x: x[1], reverse=True)
+            drop_indices = {i for i, _ in rows_gt_50_sorted[:max_droppable]}
+            print("drop_indices", drop_indices)
+            if drop_indices:
+                mask = [i for i in range(len(row_indices)) if i not in drop_indices]
+                dropped_rows = [row_indices[i] for i in sorted(drop_indices)]
+                arr = arr[mask, :]
+                row_indices = [row_indices[i] for i in mask]
+                rows_to_drop.extend(dropped_rows)
         # Step 2: Drop all columns with >50% NaNs
         col_na_frac = np.mean(np.isnan(arr), axis=0)
         cols_gt_50 = [col_indices[i] for i, frac in enumerate(col_na_frac) if frac > 0.5]
