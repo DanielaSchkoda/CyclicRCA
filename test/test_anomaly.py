@@ -1,3 +1,6 @@
+# Copyright [Amazon.com](http://amazon.com/), Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 import pytest
 import numpy as np
 from numpy.typing import NDArray
@@ -103,21 +106,13 @@ class TestMeanDeviationScorer2D:
     def test_nan_handling(self):
         baseline = np.array([[np.nan, 1, 1], [1, np.nan, -1], [-1, -1, np.nan]])
         self.scorer.fit(baseline)
-        npt.assert_array_equal(self.scorer._baseline_samples, baseline)
+        assert self.scorer.means_ is not None
+        npt.assert_array_equal(self.scorer.means_, np.zeros(3))
 
         x = np.array([[0, 1, 2]])
-        expected = np.array([[(i - i / 3) / np.std([1, -1, i]) for i in x.flatten()]])
+        expected = np.array([[0.0, 1.0, 2.0]])
         scores = self.scorer.score(x)
         npt.assert_array_equal(scores, expected)
-
-    def test_std_zero_case(self):
-        n = 100
-        baseline = np.zeros((n, 3))
-        x = np.array([[0, np.finfo(float).eps, 1]])
-        self.scorer.fit(baseline)
-        scores = self.scorer.score(x)
-        expected = np.array([[0, np.sqrt(n + 1), np.sqrt(n + 1)]])
-        npt.assert_allclose(scores, expected, rtol=0.01)
 
 
 class TestEpsilonAsymmetricRankScorer:

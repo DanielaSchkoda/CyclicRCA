@@ -28,22 +28,13 @@ class AnomalyScorer(ABC):
 
 
 class MeanDeviationScorer2D(AnomalyScorer):
-    r"""Mean deviation scorer adapted from dowhy's MeanDeviationScorer with two changes:
-    1. Supports both multi- and univariate data (as opposed to just univariate)
-    2. Incorporates the prediction target into the baseline distribution:
-        DoWhy:
+    r"""Mean deviation scorer adapted from dowhy's MeanDeviationScorer to support multivariate data.
+    The score is defined as
+
         $score(x, X) = \frac{|x - \mathbb{E}[X]|}{\sigma[X]}$
 
-        Our approach:
-        $score(x, X) = \frac{|x - \mathbb{E}[X \cup \{x\}]|}{\sigma[X \cup \{x\}]}$
-
     where X is the baseline distribution and x is the prediction target. This way, our score
-    can never become infinite (\sigma[X] might be 0) and is an e-value. Note that when scoring
-    multiple target samples x = x^{(1)}, \dots, x^{(m)}, the scorer includes only one target sample
-    at a time:
-        $score(x^{(i)}, X) = \frac{|x^{(i)} - \mathbb{E}[X \cup \{x^{(i)}\}]|}{\sigma[X \cup \{x^{(i)}\}]}$
-    and does **not** calculate
-        $score(x^{(i)}, X) =  \frac{|x - \mathbb{E}[X \cup \{x\}]|}{\sigma[X \cup \{x\}]}$
+    can be computed directly from the baseline statistics estimated in fit.
 
     The higher the score, the higher the deviation of the observation from the mean of X.
 
@@ -55,7 +46,8 @@ class MeanDeviationScorer2D(AnomalyScorer):
     """
 
     def __init__(self):
-        self._baseline_samples = None
+        self.means_: np.ndarray | None = None
+        self.stds_: np.ndarray | None = None
 
     def fit(self, X: np.ndarray) -> None:
         """Fit the scorer by computing mean and standard deviation of the input data.
@@ -72,7 +64,11 @@ class MeanDeviationScorer2D(AnomalyScorer):
         if np.isnan(X).all(axis=0).any():
             raise ValueError("Each feature must have at least one non-NaN sample.")
 
-        self._baseline_samples = X
+        self.means_ = np.nanmean(X, axis=0)
+        self.stds_ = np.nanstd(X, axis=0)
+
+        if np.any(self.stds_ == 0):
+            raise ValueError("MeanDeviationScorer2D can't be fitted when any feature has zero variance.")
 
     def score(self, X: np.ndarray) -> np.ndarray:
         """Compute anomaly scores of each sample in X.
@@ -85,42 +81,35 @@ class MeanDeviationScorer2D(AnomalyScorer):
         Returns:
             anomaly scores as a matrix of same shape as X.
         """
-        if self._baseline_samples is None:
+        if self.means_ is None or self.stds_ is None:
             raise ValueError("Scorer has not been fitted!")
 
         if np.isnan(X).any():
             raise ValueError("MeanDeviationScorer2D can't score NaNs")
 
-        if self._baseline_samples.ndim == 2 and X.ndim == 1:
+        fitted_ndim = np.ndim(self.means_)
+
+        if fitted_ndim == 1 and X.ndim == 1:
             raise ValueError(
                 "If the scorer is fitted with 2D data, X must be 2D as well."
                 "To score a single multi-feature sample, transpose it to shape (1, n_features)."
             )
 
-        if self._baseline_samples.ndim == 2 and X.shape[1] != self._baseline_samples.shape[1]:
+        if fitted_ndim == 1 and X.ndim == 2 and X.shape[1] != self.means_.shape[0]:
             raise ValueError("The number of features in X does not match the number of features in the fitted data.")
 
-        if self._baseline_samples.ndim == 1:
-            self._baseline_samples = self._baseline_samples[:, np.newaxis]
+        if fitted_ndim == 0 and X.ndim == 2 and X.shape[1] != 1:
+            raise ValueError("The number of features in X does not match the number of features in the fitted data.")
 
         ndim_input = X.ndim
         if ndim_input == 1:
             X = X[:, np.newaxis]
 
-        # Reshape arrays to allow comparison of each target sample against all baseline samples:
-        # baseline_repeated: (n_baseline, n_targets, n_features)
-        # X_b: (1, n_targets, n_features)
-        target_samples = X.shape[0]
-        baseline_repeated = np.tile(self._baseline_samples[:, np.newaxis, :], (1, target_samples, 1))
-        X_b = X[np.newaxis, :, :]
+        means = self.means_
+        stds = self.stds_
 
-        all_data_points = np.concatenate([baseline_repeated, X_b], axis=0)
-        means = np.nanmean(all_data_points, axis=0)
-        stds = np.nanstd(all_data_points, axis=0)
-
-        # Edge case zero stds: Only possible with constant baseline where std = |X - μ|/√(n+1), which
-        # becomes 0 if X == μ. In this case, the overall score is 0 / 0, which we set to 0. (X matches baseline → not anomalous)
-        scores = np.divide(abs(X - means), stds, out=np.zeros(X.shape, dtype=float), where=stds > 0)
+        # Keep scores finite when the baseline variance is zero.
+        scores = np.divide(abs(X - means), stds)
 
         if ndim_input == 1:
             scores = scores.reshape(-1)
@@ -162,7 +151,7 @@ class EpsilonAsymmetricRankScorer(AnomalyScorer):
             epsilon * 0.8 percentile of _baseline_distances[:, j].
 
     Attributes:
-        _means: numpy.ndarray
+        means_: numpy.ndarray
             Mean values computed from training data, shape (n_features,)
         _baseline_distances: numpy.ndarray
             Absolute distances from mean for training samples, shape (n_samples, n_features)
@@ -170,7 +159,7 @@ class EpsilonAsymmetricRankScorer(AnomalyScorer):
 
     def __init__(self, epsilon=EPSILON):
         self.epsilon = epsilon
-        self._means = None
+        self.means_ = None
         self._baseline_distances = None
 
     def fit(self, X: np.ndarray):
@@ -186,10 +175,10 @@ class EpsilonAsymmetricRankScorer(AnomalyScorer):
         if X.ndim == 1:
             X = X[:, np.newaxis]
 
-        with warnings.catch_warnings():  # It's fine for self._means to be NaN
+        with warnings.catch_warnings():  # It's fine for self.means_ to be NaN
             warnings.simplefilter("ignore", category=RuntimeWarning)
-            self._means = np.nanmean(X, axis=0)
-        self._baseline_distances = np.abs(X - self._means)
+            self.means_ = np.nanmean(X, axis=0)
+        self._baseline_distances = np.abs(X - self.means_)
 
         # For computing the tolerance use only upper quantiles (instead of upper and lower as in
         # EpsilonRobustRescaledMedianCDFQuantileScorerNan) since _baseline_distances are nonnegative and
@@ -200,16 +189,16 @@ class EpsilonAsymmetricRankScorer(AnomalyScorer):
         self._tolerance = upper_quantiles * self.epsilon
 
     def score(self, X):
-        if self._means is None or self._baseline_distances is None:
+        if self.means_ is None or self._baseline_distances is None:
             raise ValueError("Scorer has not been fitted!")
 
-        if X.ndim == 1 and self._means.size != 1:
+        if X.ndim == 1 and self.means_.size != 1:
             raise ValueError(
                 "If the scorer is fitted with 2D data, X must be 2D as well."
                 "To score a single multi-feature sample, reshape it to (1, n_features)."
             )
 
-        if X.ndim == 2 and X.shape[1] != self._means.size:
+        if X.ndim == 2 and X.shape[1] != self.means_.size:
             raise ValueError("The number of features in X does not match the number of features in the fitted data.")
 
         # If 1D, reshape to 2D to avoid case distinctions.
@@ -217,7 +206,7 @@ class EpsilonAsymmetricRankScorer(AnomalyScorer):
         if ndim_input == 1:
             X = X[:, np.newaxis]
 
-        distance_x = np.abs(X - self._means)
+        distance_x = np.abs(X - self.means_)
 
         # The scorer compares how the value distance_x[i, j] compares to all _baseline_distances[:, j]. So, the
         # comparison happens on the features aligned, whereas on the samples each sample of distance_x
